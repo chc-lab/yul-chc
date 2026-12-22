@@ -188,7 +188,7 @@ at('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_3', asgn(var
 nextlab('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_3', 'obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_4').
 at('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_4', fun_call(obj_allocate_memory, [var(v3)], [var(v4)])).
 nextlab('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_4', 'obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_5').
-at('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_5', codecopy([var(v3), var(v1), var(v4)])):-trace.
+at('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_5', codecopy([var(v3), var(v1), var(v4)])).
 nextlab('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_5', 'obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_6').
 at('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_6', asgn(var(v5), expr(add([var(v3), var(v4)])))).
 nextlab('obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_6', 'obj_copy_arguments_for_constructor_35_object_Lottery_143_Block0_7').

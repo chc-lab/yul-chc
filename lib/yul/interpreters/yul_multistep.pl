@@ -2,7 +2,7 @@
 
 :- multifile r_clause/2.
 :- dynamic r_clause/2.
-:- discontiguous r_clause/2, tr/3, eval/4.
+:- discontiguous r_clause/2, tr/3, eval/5.
 
 % ============================================================================
 % INITIAL ENVIRONMENT
@@ -14,9 +14,24 @@
 initGLB(Env,C) :-
     evm_globals(EG),
     free_vars(EG, EnvFree),   % all EVM variables are free
+    evm_ranges(EnvFree, C1),
     globals(Gs),
-    zero_init(Gs, EnvZero,C), % all user-defined globals are 0
-    append(EnvFree,EnvZero, Env).
+    zero_init(Gs, EnvZero,C2), % all user-defined globals are 0
+    append(EnvFree,EnvZero, Env),
+    append(C1,C2, C).
+
+% evm_ranges(+D, -Cns): the EVM variables in D are words, or addresses
+evm_ranges([], []).
+evm_ranges([(K,V)|D], Cns) :-
+    ( address_var(K) -> address_range(V, C1) ; word_range(V, C1) ),
+    evm_ranges(D, C2),
+    append(C1,C2, Cns).
+
+% address_var(?K): the EVM variable K is an address
+address_var(address).
+address_var('msg.sender').
+address_var(tsender).      % tx.origin
+address_var(mbeneficiary). % block.coinbase
 
 % initLOC(-S): empty local environment
 initLOC([]).
@@ -124,9 +139,10 @@ r_clause(
 % ============================================================================
 % LOOKUP
 % ============================================================================
-% lookup_evm(+K, +Env, -V): V is the value of the EVM variable K
-lookup_evm(K, (D,_,_), V) :-
-    check_evm(K),
+% lookup_evm(+L, +K, +Env, -V): V is the value of the EVM variable K, read at
+% label L
+lookup_evm(L, K, (D,_,_), V) :-
+    check_evm(L,K),
     lookup_list(K,D, V).
 
 % lookup_list(+I, +L, -V): V is the value of the key I in the list of pairs L
@@ -143,16 +159,16 @@ lookup_list(I,[(J,_)|L], V) :-
 
 % update for storage locations
 update((D,M,S),off(K),NV, (D1,M,S)) :-
-    check_tracked(K,D,storage),
+    check_tracked(none,K,D,storage),
     update_list(D,K,NV, D1).
 % update for memory locations
 update((D,M,S),mem(K),NV, (D,M1,S)) :-
-    check_tracked(K,M,memory),
+    check_tracked(none,K,M,memory),
     update_list(M,K,NV, M1).
 % update for EVM variables
 update((D,M,S),K,NV, (D1,M,S)) :-
     atom(K),
-    check_evm(K),
+    check_evm(none,K),
     update_list(D,K,NV, D1).
 % update for local variables
 update((D,M,S),var(K),NV, (D,M,S1)) :-
@@ -187,25 +203,45 @@ update_list_off([(I,V)|E],J,NV, [(I,V)|E1]) :-
 % tracked EVM variables those listed by evm_globals/1. Using any other one is
 % a mistake in the specification: VeriMAP stops with an error.
 
-% check_tracked(+K, +Cells, +Area): the address K is a key of the list of
+% The error says where the mistake is, if the label L of the command is known
+% (L is none in eval_arg/4 and update/4, which do not have it).
+
+% check_tracked(+L, +K, +Cells, +Area): the address K is a key of the list of
 % pairs Cells; otherwise stop with an error. Area is storage or memory.
-check_tracked(K,Cells,_Area) :-
+check_tracked(_L,K,Cells,_Area) :-
     member((I,_),Cells), I == K,
     !.
-check_tracked(K,_Cells,Area) :-
-    untracked_error(K,Area).
+check_tracked(L,K,_Cells,Area) :-
+    ( Area = storage -> List = globals ; List = memory ),
+    location(L,At),
+    io:map_error(format('untracked ~w address 0x~16r~w: add it to ~w/1',[Area,K,At,List])).
 
-% check_evm(+K): K is an EVM variable; otherwise stop with an error
-check_evm(K) :-
+% check_address(+L, +A, +Env): the address A, off(K) or mem(K), is tracked;
+% nothing to check if K is unbound (any tracked address)
+check_address(_L,A,_Env) :-
+    arg(1,A,K), var(K),
+    !.
+check_address(L,off(K),(D,_,_)) :-
+    check_tracked(L,K,D,storage).
+check_address(L,mem(K),(_,M,_)) :-
+    check_tracked(L,K,M,memory).
+
+% check_evm(+L, +K): K is an EVM variable; otherwise stop with an error
+check_evm(_L,K) :-
     is_evm(K),
     !.
-check_evm(K) :-
-    io:map_error(format('untracked EVM variable ~w: add it to evm_globals/1',[K])).
+check_evm(L,K) :-
+    location(L,At),
+    io:map_error(format('untracked EVM variable ~w~w: add it to evm_globals/1',[K,At])).
 
-% untracked_error(+K, +Area): print the error and stop
-untracked_error(K,Area) :-
-    ( Area = storage -> List = globals ; List = memory ),
-    io:map_error(format('untracked ~w address 0x~16r: add it to ~w/1',[Area,K,List])).
+% check_effects(+L, +Effects): the EVM variables havocked by a call are tracked
+check_effects(L,Effects) :-
+    forall(( member(K,Effects), K \== mem, K \== storage ), check_evm(L,K)).
+
+% location(+L, -At): At is the text ' at L', or empty if L is none
+location(none,'') :- !.
+location(L,At) :-
+    format(atom(At),' at ~w',[L]).
 
 % ============================================================================
 % HAVOC PREDICATES
@@ -221,6 +257,9 @@ untracked_error(K,Area) :-
 % Cns constrains V to the values of a 256-bit word: 0 =< V < 2^256.
 % This is the only place that defines the range of a fresh value.
 word_range(V, [V >= 0, V < 115792089237316195423570985008687907853269984665640564039457584007913129639936]). % 2^256
+
+% address_range(?V, -Cns): V is an address
+address_range(V, [V >= 0, V < 1461501637330902918203684832716283019655932542976]). % 2^160
 
 % havoc_entry(+Entry, -Entry1, -Cns)
 % Entry1 is the entry Entry = (K,V) with the same key K and a fresh
@@ -320,13 +359,15 @@ tr(cf(cmd(L, cj(V0,_L1,L2)), Env), cf(cmd(L2,C), Env), [X0=\=0|Cns]) :-
 
 % ----------------------------------------------------------------------------
 % Assignment
-% asgn(x, expr(e)): x := e. The value of e is computed by eval/4, which has
+% asgn(x, expr(e)): x := e. The value of e is computed by eval/5, which has
 % as many clauses as each operation needs (lt, gt, ...), also for operations
 % that read the environment (address, gas, balance):
-%   eval(Op([Args]), (Globals, Memory, Frame), Value, Cns)
+%   eval(L, Op([Args]), (Globals, Memory, Frame), Value, Cns)
+% L is the label of the assignment, used by or and by the error messages
 tr(cf(cmd(L, asgn(X,expr(E))), Env), cf(cmd(L1,C), Env1), Cns) :-
     enabled(L),
-    eval(E,Env, V,Cns),
+    check_expr(L,E),
+    eval(L,E,Env, V,Cns),
     update(Env,X,V,Env1),
     nextlab(L,L1),
     at(L1,C).
@@ -342,6 +383,7 @@ tr(cf(cmd(L, sstore([V0, T1])), (D,M,F)), FinalConfig,Cns) :- % p is a variable:
 tr(cf(cmd(L, sstore([V0, T1])), Env), cf(cmd(L1,C), Env1),Cns) :- % p is a known slot off(K)
     enabled(L),
     nonvar(T1), T1=off(V1),
+    check_address(L,off(V1),Env),
     eval_arg(V0,Env, X0,Cns),
     update(Env,off(V1),X0, Env1),
     nextlab(L,L1),
@@ -364,6 +406,7 @@ tr(cf(cmd(L, mstore([V0,var(V1)])), (D,M,F)), FinalConfig,Cns) :- % p is a varia
 tr(cf(cmd(L, mstore([V0,mem(V1)])), Env), cf(cmd(L1,C), Env2), Cns) :- % p is a known key mem(K)
     enabled(L),
     nonvar(V1),
+    check_address(L,mem(V1),Env),
     eval_arg(V0,Env, X0,Cns),
     update(Env, mem(V1), X0, Env2),
     nextlab(L, L1),
@@ -410,6 +453,39 @@ mem_op(setimmutable).     % setimmutable(off, "name", v): writes into memory
 % These statements have no tr/3 rule, on purpose: the analysis is about a
 % single transaction and the reachability of panic_error_0x01, and nothing
 % is executed after them, so the path stops there.
+
+% end_op(?Op): Op is a statement that ends the transaction
+end_op(return).
+end_op(stop).
+end_op(selfdestruct).
+end_op(revert).
+end_op(invalid).
+
+% ----------------------------------------------------------------------------
+% Unsupported statement: stop the specialization with an error
+tr(cf(cmd(L, Cmd), _Env), _Cf, []) :-
+    nonvar(Cmd),
+    enabled(L),
+    functor(Cmd, Op, _),
+    \+ supported_op(Op),
+    io:map_error(format('unsupported command ~w at ~w',[Op,L])).
+
+% supported_op(?Op): Op is a statement with a tr/3 rule, or without one on
+% purpose (abort, ret and the statements that end the transaction)
+supported_op(abort).
+supported_op(ret).
+supported_op(fun_call).
+supported_op(goto).
+supported_op(cj).
+supported_op(asgn).
+supported_op(sstore).
+supported_op(mstore).
+supported_op(Op) :- end_op(Op).
+supported_op(Op) :- mem_op(Op).
+supported_op(Op) :- skip_op(Op).
+supported_op(Op) :- create_op(Op).
+supported_op(Op) :- call_effects(Op,_,_).
+supported_op(Op) :- log_topics(Op,_).
 
 % ----------------------------------------------------------------------------
 % Function call
@@ -599,6 +675,7 @@ tr(cf(cmd(L, Cmd), Env0), cf(cmd(L1, C), Env2), Cns) :-
     ;   ACns = [A > 0, A < 1461501637330902918203684832716283019655932542976], % 2^160
         Effects = [storage, balance, returndata, gas]
     ),
+    check_effects(L, Effects),
     havoc_all(Effects, Env0, Env1, HCns),
     append(ACns, HCns, Cns),
     update(Env1, R, A, Env2),
@@ -678,7 +755,7 @@ tr(cf(cmd(L, Cmd), Env0), cf(cmd(L1, C), Env2), Cns) :-
     enabled(L),
     % outcome
     (   F = 1, Effects0 = OnSuccess,
-        call_success_cns(Op, Args, Env0, SCns)
+        call_success_cns(L, Op, Args, Env0, SCns)
     ;   F = 0, Effects0 = OnFailure,
         SCns = []
     ),
@@ -693,9 +770,10 @@ tr(cf(cmd(L, Cmd), Env0), cf(cmd(L1, C), Env2), Cns) :-
         )
     ),
     % havoc, gas never increases
-    lookup_evm(gas, Env0, Gas0),
+    check_effects(L, Effects),
+    lookup_evm(L,gas, Env0, Gas0),
     havoc_all(Effects, Env0, Env1, HCns),
-    lookup_evm(gas, Env1, Gas1),
+    lookup_evm(L,gas, Env1, Gas1),
     update(Env1, R, Flag, Env2),
     append([[Flag = F, Gas1 =< Gas0], SCns, OSCns, MCns, HCns], Cns),
     nextlab(L, L1),
@@ -722,16 +800,16 @@ call_effects(staticcall,
              [mem, returndata, gas],
              [mem, returndata, gas]).
 
-% call_success_cns(+Op, +Args, +Env, -Cns)
+% call_success_cns(+L, +Op, +Args, +Env, -Cns)
 % Cns holds when a call Op(Args, _) can succeed in Env: a call that
 % transfers value V (call, callcode) needs V =< balance; the others
 % have no extra condition.
-call_success_cns(Op, Args, Env, [W =< B|WCns]) :-
+call_success_cns(L, Op, Args, Env, [W =< B|WCns]) :-
     value_call(Op),
     nth0(4, Args, V),
     eval_arg(V, Env, W, WCns),
-    lookup_evm(balance, Env, B).
-call_success_cns(Op, _Args, _Env, []) :-
+    lookup_evm(L,balance, Env, B).
+call_success_cns(_L, Op, _Args, _Env, []) :-
     \+ value_call(Op).
 
 % value_call(?Op): Op transfers value (5th element of Args)
@@ -757,7 +835,7 @@ eval_arg(A,(D,_,_), V,[V=X]) :-
     A = off(K),
     nonvar(K),
     !,
-    check_tracked(K,D,storage),
+    check_tracked(none,K,D,storage),
     lookup_list(K,D,X).
 eval_arg(A,(D,_,_), V,[K=I,V=X]) :-
     nonvar(A),
@@ -775,7 +853,7 @@ eval_arg(A,(_,M,_), V,[V=X]) :-
     nonvar(A),
     A = mem(K),
     nonvar(K),
-    check_tracked(K,M,memory),
+    check_tracked(none,K,M,memory),
     lookup_list(K,M,X).
 eval_arg(A,(_,M,_), V,[K=I,V=X]) :-
     nonvar(A),
@@ -784,103 +862,124 @@ eval_arg(A,(_,M,_), V,[K=I,V=X]) :-
     member((I,X),M).
 
 % ============================================================================
-% EXPRESSION EVALUATION: eval/4
+% EXPRESSION EVALUATION: eval/5
 % ============================================================================
 
 % ----------------------------------------------------------------------------
 % Comparison and arithmetic
 %% iszero(x): 1 if x == 0, 0 otherwise
-eval(iszero([V0]),Env, V1,[X0=0,V1=1|Cns]) :-
+eval(_L, iszero([V0]),Env, V1,[X0=0,V1=1|Cns]) :-
     eval_arg(V0,Env, X0,Cns).
-eval(iszero([V0]),Env, V1,[X0=\=0,V1=0|Cns]) :-
+eval(_L, iszero([V0]),Env, V1,[X0=\=0,V1=0|Cns]) :-
     eval_arg(V0,Env, X0,Cns).
 
 %% eq(x, y): 1 if x == y, 0 otherwise
 % JSON arguments are reversed: eq([Y, X]), so V0 = y, V1 = x
-eval(eq([V0,V1]),Env, V2,[X0=Y0,V2=1|Cns]) :-
+eval(_L, eq([V0,V1]),Env, V2,[X0=Y0,V2=1|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
-eval(eq([V0,V1]),Env, V2,[X0=\=Y0,V2=0|Cns]) :-
+eval(_L, eq([V0,V1]),Env, V2,[X0=\=Y0,V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 
 %% lt(x, y): 1 if x < y, 0 otherwise
 % JSON arguments are reversed: lt([Y, X]), so V0 = y, V1 = x
-eval(lt([V0,V1]),Env, V2,[X0<Y0, V2=1|Cns]) :-
+eval(_L, lt([V0,V1]),Env, V2,[X0<Y0, V2=1|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
-eval(lt([V0,V1]),Env, V2,[X0>=Y0, V2=0|Cns]) :-
+eval(_L, lt([V0,V1]),Env, V2,[X0>=Y0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 
 %% gt(x, y): 1 if x > y, 0 otherwise
 % JSON arguments are reversed: gt([Y, X]), so V0 = y, V1 = x
-eval(gt([V0,V1]),Env, V2,[X0>Y0, V2=1|Cns]) :-
+eval(_L, gt([V0,V1]),Env, V2,[X0>Y0, V2=1|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
-eval(gt([V0,V1]),Env, V2,[X0=<Y0, V2=0|Cns]) :-
+eval(_L, gt([V0,V1]),Env, V2,[X0=<Y0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 
 %% slt(x, y): 1 if x < y, 0 otherwise, for signed numbers in two's complement
 % JSON arguments are reversed: slt([Y, X]), so V0 = y, V1 = x
-eval(slt([V0,V1]),Env, V2,[X0<Y0, V2=1|Cns]) :-
+eval(_L, slt([V0,V1]),Env, V2,Cns) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
-    append(C1,C2,Cns).
-eval(slt([V0,V1]),Env, V2,[X0>=Y0, V2=0|Cns]) :-
-    eval_arg(V0,Env, Y0,C1),
-    eval_arg(V1,Env, X0,C2),
-    append(C1,C2,Cns).
+    signed_lt(X0,Y0, V2,C3),
+    append([C3,C1,C2],Cns).
 
-%% sgt(x, y): 1 if x > y, 0 otherwise, for signed numbers in two's complement
+%% sgt(x, y): 1 if x > y, 0 otherwise, for signed numbers: slt(y, x)
 % JSON arguments are reversed: sgt([Y, X]), so V0 = y, V1 = x
-eval(sgt([V0,V1]), Env, V2,[X0>Y0, V2=1|Cns]) :-
-    eval_arg(V0,Env, Y0,C1),
-    eval_arg(V1,Env, X0,C2),
-    append(C1,C2,Cns).
-eval(sgt([V0,V1]), Env, V2,[X0=<Y0, V2=0|Cns]) :-
-    eval_arg(V0,Env, Y0,C1),
-    eval_arg(V1,Env, X0,C2),
-    append(C1,C2,Cns).
+eval(L, sgt([V0,V1]),Env, V2,Cns) :-
+    eval(L, slt([V1,V0]),Env, V2,Cns).
 
-%% add(x, y): x + y
+% signed_lt(?X, ?Y, ?V, -Cns): V is 1 if the word X is less than the word Y as
+% a signed number, 0 otherwise. A word is negative iff it is >= 2^255; two
+% words with the same sign are in the same order as the unsigned ones.
+signed_lt(X,Y, V,[X>=H, Y<H,  V=1]) :- min_negative(H).  % x < 0 =< y
+signed_lt(X,Y, V,[X<Y,  Y<H,  V=1]) :- min_negative(H).  % 0 =< x < y
+signed_lt(X,Y, V,[X<Y,  X>=H, V=1]) :- min_negative(H).  % x < y < 0
+signed_lt(X,Y, V,[X<H,  Y>=H, V=0]) :- min_negative(H).  % y < 0 =< x
+signed_lt(X,Y, V,[X>=Y, X<H,  V=0]) :- min_negative(H).  % 0 =< y =< x
+signed_lt(X,Y, V,[X>=Y, Y>=H, V=0]) :- min_negative(H).  % y =< x < 0
+
+% min_negative(-H): the smallest word that is negative as a signed number
+min_negative(57896044618658097711785492504343953926634992332820282019728792003956564819968). % 2^255
+
+%% add(x, y): (x + y) mod 2^256
 % JSON arguments are reversed: add([Y, X]), so V0 = y, V1 = x
-eval(add([V0,V1]),Env, V2,[V2=X0+Y0|Cns]) :-
+eval(_L, add([V0,V1]),Env, V2,[X0+Y0<W, V2=X0+Y0|Cns]) :-      % no overflow
+    word_size(W),
+    eval_arg(V0,Env, Y0,C1),
+    eval_arg(V1,Env, X0,C2),
+    append(C1,C2,Cns).
+eval(_L, add([V0,V1]),Env, V2,[X0+Y0>=W, V2=X0+Y0-W|Cns]) :-   % overflow
+    word_size(W),
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 
-%% sub(x, y): x - y
+%% sub(x, y): (x - y) mod 2^256
 % JSON arguments are reversed: sub([Y, X]), so V0 = y, V1 = x
-eval(sub([V0,V1]),Env, V2,[V2=X0-Y0|Cns]) :-
+eval(_L, sub([V0,V1]),Env, V2,[X0>=Y0, V2=X0-Y0|Cns]) :-       % no underflow
+    eval_arg(V0,Env, Y0,C1),
+    eval_arg(V1,Env, X0,C2),
+    append(C1,C2,Cns).
+eval(_L, sub([V0,V1]),Env, V2,[X0<Y0, V2=X0-Y0+W|Cns]) :-      % underflow
+    word_size(W),
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 
-%% mul(x, y): x * y
+% word_size(-W): the number of words
+word_size(115792089237316195423570985008687907853269984665640564039457584007913129639936). % 2^256
+
+%% mul(x, y): (x * y) mod 2^256
 % JSON arguments are reversed: mul([Y, X]), so V0 = y, V1 = x
 % The constraints stay linear (LIA): X0*Y0 is never emitted.
-% NOTE: no wraparound yet: the result is the unbounded product.
-% Literal operand num(C): C is known in Prolog, so V2 = C*X is linear
-% and exact (also when X = 0 or C = 0): one case, no split.
-eval(mul([num(C),V1]), Env, V2,[V2=C*X0|Cns]) :-
+% Literal operand num(C): C is known in Prolog, so C*X is linear. The result
+% is exact if there is no overflow (also when X = 0 or C = 0).
+eval(_L, mul([num(C),V1]), Env, V2,Cns) :-
     integer(C),
-    eval_arg(V1,Env, X0,Cns).
-eval(mul([V0,num(C)]), Env, V2,[V2=C*Y0|Cns]) :-
+    eval_arg(V1,Env, X0,C1),
+    mul_literal(C,X0, V2,C2),
+    append(C2,C1,Cns).
+eval(_L, mul([V0,num(C)]), Env, V2,Cns) :-
     integer(C), \+ literal(V0),
-    eval_arg(V0,Env, Y0,Cns).
+    eval_arg(V0,Env, Y0,C1),
+    mul_literal(C,Y0, V2,C2),
+    append(C2,C1,Cns).
 % Both operands symbolic: exact zero cases, otherwise V2 is havocked.
-eval(mul([V0,V1]), Env, V2,[Y0=0, V2=0|Cns]) :-
+eval(_L, mul([V0,V1]), Env, V2,[Y0=0, V2=0|Cns]) :-
     \+ literal(V0), \+ literal(V1),
     eval_arg(V0,Env, Y0,Cns).
-eval(mul([V0,V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
+eval(_L, mul([V0,V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
     \+ literal(V0), \+ literal(V1),
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
@@ -888,27 +987,35 @@ eval(mul([V0,V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
 % NOTE: V2 is havocked; the model does not track the product of two variables.
 % Only the word range: with wraparound the product can be smaller than
 % either operand (e.g. 2^255 * 2 = 0), so V2 >= X0 would not be sound.
-eval(mul([V0,V1]), Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
+eval(_L, mul([V0,V1]), Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
     \+ literal(V0), \+ literal(V1),
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     word_range(V2, RCns),
     append([C1,C2,RCns],Cns).
 
+% mul_literal(+C, ?X, ?V, -Cns): V = (C * X) mod 2^256, C an integer
+mul_literal(C,X, V,[C*X<W, V=C*X]) :-      % no overflow
+    word_size(W).
+mul_literal(C,X, V,[C*X>=W|RCns]) :-       % overflow
+    % NOTE: V is havocked
+    word_size(W),
+    word_range(V, RCns).
+
 % literal(+Arg): Arg is an integer literal num(C)
 literal(num(C)) :- integer(C).
 
 %% div(x, y): x / y, or 0 if y == 0
 % JSON arguments are reversed: div([Y, X]), so V0 = y, V1 = x
-eval(div([V0,_V1]),Env, V2,[Y0=0, V2=0|Cns]) :-
+eval(_L, div([V0,_V1]),Env, V2,[Y0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,Cns).
-eval(div([V0,V1]),Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
+eval(_L, div([V0,V1]),Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 % NOTE: V2 is havocked; the model does not track div results.
 % Sound bound: since y >= 1, x / y =< x.
-eval(div([V0,V1]),Env, V2,[Y0=\=0, X0=\=0, V2=<X0|Cns]) :-
+eval(_L, div([V0,V1]),Env, V2,[Y0=\=0, X0=\=0, V2=<X0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     word_range(V2, RCns),
@@ -916,15 +1023,15 @@ eval(div([V0,V1]),Env, V2,[Y0=\=0, X0=\=0, V2=<X0|Cns]) :-
 
 %% sdiv(x, y): x / y for signed numbers in two's complement, or 0 if y == 0
 % JSON arguments are reversed: sdiv([Y, X]), so V0 = y, V1 = x
-eval(sdiv([V0,_V1]),Env, V2,[Y0=0, V2=0|Cns]) :-
+eval(_L, sdiv([V0,_V1]),Env, V2,[Y0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,Cns).
-eval(sdiv([V0,V1]),Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
+eval(_L, sdiv([V0,V1]),Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 % NOTE: V2 is havocked; the model does not track sdiv results.
 % Only the word range: a signed result can be any word.
-eval(sdiv([V0, V1]),Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
+eval(_L, sdiv([V0, V1]),Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     word_range(V2, RCns),
@@ -932,15 +1039,15 @@ eval(sdiv([V0, V1]),Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
 
 %% mod(x, y): x % y, or 0 if y == 0
 % JSON arguments are reversed: mod([Y, X]), so V0 = y, V1 = x
-eval(mod([V0,_V1]), Env, V2,[Y0=0, V2=0|Cns]) :-
+eval(_L, mod([V0,_V1]), Env, V2,[Y0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,Cns).
-eval(mod([V0,V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
+eval(_L, mod([V0,V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 % NOTE: V2 is havocked; the model does not track mod results.
 % Sound bounds: x % y < y and x % y =< x.
-eval(mod([V0,V1]), Env, V2,[Y0=\=0, X0=\=0, V2<Y0, V2=<X0|Cns]) :-
+eval(_L, mod([V0,V1]), Env, V2,[Y0=\=0, X0=\=0, V2<Y0, V2=<X0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     word_range(V2, RCns),
@@ -948,28 +1055,81 @@ eval(mod([V0,V1]), Env, V2,[Y0=\=0, X0=\=0, V2<Y0, V2=<X0|Cns]) :-
 
 %% smod(x, y): x % y for signed numbers in two's complement, or 0 if y == 0
 % JSON arguments are reversed: smod([Y, X]), so V0 = y, V1 = x
-eval(smod([V0,_V1]), Env, V2,[Y0=0, V2=0|Cns]) :-
+eval(_L, smod([V0,_V1]), Env, V2,[Y0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,Cns).
-eval(smod([V0, V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
+eval(_L, smod([V0, V1]), Env, V2,[Y0=\=0, X0=0, V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     append(C1,C2,Cns).
 % NOTE: V2 is havocked; the model does not track smod results.
 % Only the word range: a signed result can be any word.
-eval(smod([V0, V1]), Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
+eval(_L, smod([V0, V1]), Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
     eval_arg(V0,Env, Y0,C1),
     eval_arg(V1,Env, X0,C2),
     word_range(V2, RCns),
     append([C1,C2,RCns],Cns).
 
 % ----------------------------------------------------------------------------
+% Supported expressions
+% check_expr(+L, +E): stop with an error if the operation of the expression E,
+% at label L, is not supported
+check_expr(L,E) :-
+    functor(E, Op, _),
+    (   supported_expr(Op)
+    ->  true
+    ;   io:map_error(format('unsupported expression ~w at ~w',[Op,L]))
+    ).
+
+% supported_expr(?Op): Op is an operation with a rule of eval/5
+supported_expr(Op) :- havoc_op(Op).
+supported_expr(iszero).
+supported_expr(eq).
+supported_expr(lt).
+supported_expr(gt).
+supported_expr(slt).
+supported_expr(sgt).
+supported_expr(add).
+supported_expr(sub).
+supported_expr(mul).
+supported_expr(div).
+supported_expr(sdiv).
+supported_expr(mod).
+supported_expr(smod).
+supported_expr(phiFunction).
+supported_expr(and).
+supported_expr(or).
+supported_expr(not).
+supported_expr(shl).
+supported_expr(shr).
+supported_expr(sar).
+supported_expr(gas).
+supported_expr(address).
+supported_expr(balance).
+supported_expr(selfbalance).
+supported_expr(caller).
+supported_expr(callvalue).
+supported_expr(chainid).
+supported_expr(basefee).
+supported_expr(origin).
+supported_expr(gasprice).
+supported_expr(coinbase).
+supported_expr(timestamp).
+supported_expr(number).
+supported_expr(prevrandao).
+supported_expr(difficulty).
+supported_expr(gaslimit).
+supported_expr(memoryguard).
+supported_expr(mload).
+supported_expr(sload).
+
+% ----------------------------------------------------------------------------
 % Havocked operations
-% eval(E, Env, V, Cns) for an operation listed by havoc_op/1, which the
+% eval(L, E, Env, V, Cns) for an operation listed by havoc_op/1, which the
 % model does not compute: V is a fresh word (0 =< V < 2^256), possibly
 % bounded by havoc_bound/5. The arguments are not evaluated, except
 % those havoc_bound/5 needs. Each operation is recognised by its
 % functor only, so e.g. both datasize and datasize([...]) match.
-eval(E, Env, V, Cns) :-
+eval(_L, E, Env, V, Cns) :-
     havoc_op(Op),
     functor(E, Op, _),
     word_range(V, RCns),
@@ -982,6 +1142,7 @@ havoc_op(addmod).          % addmod(x, y, m):  (x + y) % m, bounded
 havoc_op(mulmod).          % mulmod(x, y, m):  (x * y) % m, bounded
 havoc_op(xor).             % xor(x, y):        bitwise xor
 havoc_op(byte).            % byte(n, x):       n-th byte of x, bounded
+havoc_op(clz).             % clz(x):           number of leading zero bits, bounded
 havoc_op(signextend).      % signextend(i, x): sign extension of x
 havoc_op(keccak256).       % keccak256(p, n):  hash of mem[p..p+n)
 havoc_op(extcodehash).     % extcodehash(a):   code hash of address a
@@ -1008,6 +1169,7 @@ havoc_op(linkersymbol).    % linkersymbol(l):  address of library l, bounded
 %     V = 0 if m = 0, otherwise V < m;
 %   - byte(n, x), as byte([X, N]):
 %     V = 0 if n > 31, otherwise V =< 255;
+%   - clz(x): V =< 256;
 %   - linkersymbol(l): V is an address, V < 2^160;
 %   - any other operation: no extra constraint.
 havoc_bound(addmod, addmod([M|_]), Env, V, Cns) :-
@@ -1020,6 +1182,7 @@ havoc_bound(byte, byte([_X, N]), Env, V, Cns) :-
     ;   BCns = [N0 =< 31, V =< 255]
     ),
     append(NCns, BCns, Cns).
+havoc_bound(clz, _E, _Env, V, [V =< 256]).
 havoc_bound(linkersymbol, _E, _Env, V, [V < 1461501637330902918203684832716283019655932542976]). % 2^160
 havoc_bound(Op, _E, _Env, _V, []) :-
     \+ bounded_op(Op).
@@ -1028,6 +1191,7 @@ havoc_bound(Op, _E, _Env, _V, []) :-
 bounded_op(addmod).
 bounded_op(mulmod).
 bounded_op(byte).
+bounded_op(clz).
 bounded_op(linkersymbol).
 
 % mod_bound(+M, +Env, ?V, -Cns): V is a result modulo M
@@ -1041,7 +1205,7 @@ mod_bound(M, Env, V, Cns) :-
 % ----------------------------------------------------------------------------
 % SSA phi function
 %% phiFunction(x): the value of x
-eval(phiFunction([V0]),Env, V2,[V1=V2|Cns]) :-
+eval(_L, phiFunction([V0]),Env, V2,[V1=V2|Cns]) :-
     eval_arg(V0,Env, V1,Cns).
 
 % ----------------------------------------------------------------------------
@@ -1051,32 +1215,32 @@ eval(phiFunction([V0]),Env, V2,[V1=V2|Cns]) :-
 % JSON arguments are reversed: and([Y, X]), so V0 = y, V1 = x
 % A constant mask is recognised in either position, as a literal num(C) or
 % as a local variable that holds a constant.
-eval(and([V0, V1]), Env, V2, Cns) :-            % low mask 2^k-1
+eval(_L, and([V0, V1]), Env, V2, Cns) :-            % low mask 2^k-1
     const_operand(V0, V1, Env, M, T),
     low_mask(M),
     !,
     eval_arg(T, Env, X0, C1),
     truncate_mask(X0, M, V2, C2),
     append(C1, C2, Cns).
-eval(and([V0, V1]), Env, V2, Cns) :-            % high mask 2^256-2^k
+eval(_L, and([V0, V1]), Env, V2, Cns) :-            % high mask 2^256-2^k
     const_operand(V0, V1, Env, M, T),
     high_mask(M, P),
     !,
     eval_arg(T, Env, X0, C1),
     clear_low_bits(X0, P, V2, C2),
     append(C1, C2, Cns).
-eval(and([V0, V1]), Env, V2, [Y0=0, V2=0|Cns]) :-                 % y = 0
+eval(_L, and([V0, V1]), Env, V2, [Y0=0, V2=0|Cns]) :-                 % y = 0
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, _X0, C1),
     append(C0, C1, Cns).
-eval(and([V0, V1]), Env, V2, [Y0=\=0, X0=0, V2=0|Cns]) :-         % x = 0
+eval(_L, and([V0, V1]), Env, V2, [Y0=\=0, X0=0, V2=0|Cns]) :-         % x = 0
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
 % NOTE: V2 is havocked, bounded by both operands (x & y =< x, y).
 % The word range is needed while add/sub/mul have no wraparound (an
 % operand can exceed 2^256-1); with wraparound it is implied by V2 =< X0.
-eval(and([V0, V1]), Env, V2, [Y0=\=0, X0=\=0, V2=<X0, V2=<Y0|Cns]) :-
+eval(_L, and([V0, V1]), Env, V2, [Y0=\=0, X0=\=0, V2=<X0, V2=<Y0|Cns]) :-
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     word_range(V2, RCns),
@@ -1128,49 +1292,79 @@ low_mask(M) :-
 %% or(x, y): bitwise or of x and y (bit i of the result is 1 if bit i of at
 % least one operand is 1)
 % JSON arguments are reversed: or([Y, X]), so V0 = y, V1 = x
-eval(or([V0,V1]),Env, V2,[Y0=0,   X0=0,   V2=0|Cns]) :-
+% Exact if x and y are masked so that they have no bit in common: solc
+% replaces a field of a slot by or(and(slot, not(mask)), and(value, mask))
+eval(L, or([V0,V1]),Env, V2,[V2=X0+Y0|Cns]) :-
+    masked(L, V0, Env, [], M0),
+    masked(L, V1, Env, [], M1),
+    M0 /\ M1 =:= 0,
+    !,
+    eval_arg(V0,Env, Y0,C0),
+    eval_arg(V1,Env, X0,C1),
+    word_range(V2, RCns),
+    append([C0,C1,RCns],Cns).
+eval(_L, or([V0,V1]),Env, V2,[Y0=0,   X0=0,   V2=0|Cns]) :-
     eval_arg(V0,Env, Y0,C0),
     eval_arg(V1,Env, X0,C1),
     append(C0,C1,Cns).
-eval(or([V0,V1]),Env, V2,[Y0=\=0, X0=0,   V2=Y0|Cns]) :-
+eval(_L, or([V0,V1]),Env, V2,[Y0=\=0, X0=0,   V2=Y0|Cns]) :-
     eval_arg(V0,Env, Y0,C0),
     eval_arg(V1,Env, X0,C1),
     append(C0,C1,Cns).
-eval(or([V0,V1]),Env, V2,[Y0=0,   X0=\=0, V2=X0|Cns]) :-
+eval(_L, or([V0,V1]),Env, V2,[Y0=0,   X0=\=0, V2=X0|Cns]) :-
     eval_arg(V0,Env, Y0,C0),
     eval_arg(V1,Env, X0,C1),
     append(C0,C1,Cns).
-% NOTE: V2 is havocked; the model does not track or results.
+% NOTE: V2 is havocked; or is exact only in the cases above.
 % Sound bounds: x | y >= x, x | y >= y and x | y =< x + y.
-eval(or([V0,V1]),Env, V2,[Y0=\=0, X0=\=0, V2>=X0, V2>=Y0, V2=<X0+Y0|Cns]) :-
+eval(_L, or([V0,V1]),Env, V2,[Y0=\=0, X0=\=0, V2>=X0, V2>=Y0, V2=<X0+Y0|Cns]) :-
     eval_arg(V0,Env, Y0,C0),
     eval_arg(V1,Env, X0,C1),
     word_range(V2, RCns),
     append([C0,C1,RCns],Cns).
 
+% masked(+L, +Arg, +Env, +Ks, -M): the last assignment to the local variable
+% Arg before L, in the same block, is and(x, M) or and(M, x), where M is a
+% constant: a literal, or a local that has not been assigned since then. Ks are
+% the locals assigned between that assignment and the or. Only assignments are
+% crossed: any other command makes masked/5 fail.
+% NOTE: blocks must be entered only from their first command.
+masked(L, var(K), Env, Ks, M) :-
+    nextlab(L0, L),
+    at(L0, asgn(var(K0), expr(E))),
+    !,
+    (   K0 == K
+    ->  E = and(Args),
+        member(A, Args),
+        \+ ( A = var(K1), memberchk(K1, [K|Ks]) ),
+        const_arg(A, Env, M),
+        !
+    ;   masked(L0, var(K), Env, [K0|Ks], M)
+    ).
+
 %% not(x): bitwise negation of x (its 256-bit complement)
 % The complement of a literal is computed here: V2 is a number, so that and/2
 % can recognise it as a mask.
-eval(not([num(C)]),_Env, V2,[]) :-
+eval(_L, not([num(C)]),_Env, V2,[]) :-
     integer(C),
     !,
     V2 is 2^256 - 1 - C.
-eval(not([V0]),Env, V2,[V2 = 115792089237316195423570985008687907853269984665640564039457584007913129639935 - X|Cns]) :-
+eval(_L, not([V0]),Env, V2,[V2 = 115792089237316195423570985008687907853269984665640564039457584007913129639935 - X|Cns]) :-
     eval_arg(V0,Env, X,Cns).
 
 %% shl(x, y): logical shift left of y by x bits
 % JSON arguments are reversed: shl([Y, X]), so V0 = y (value), V1 = x (shift)
-eval(shl([V0,V1]), Env, V2, [X0=0, V2=Y0|Cns]) :-          % shift 0: identity
+eval(_L, shl([V0,V1]), Env, V2, [X0=0, V2=Y0|Cns]) :-          % shift 0: identity
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
-eval(shl([V0,V1]), Env, V2, [X0=\=0, Y0=0, V2=0|Cns]) :-   % value 0: result 0
+eval(_L, shl([V0,V1]), Env, V2, [X0=\=0, Y0=0, V2=0|Cns]) :-   % value 0: result 0
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
 % NOTE: V2 is havocked; the model does not track shl results.
 % Only the word range: the shifted value wraps around 2^256.
-eval(shl([V0,V1]), Env, V2, [X0=\=0, Y0=\=0|Cns]) :-
+eval(_L, shl([V0,V1]), Env, V2, [X0=\=0, Y0=\=0|Cns]) :-
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     word_range(V2, RCns),
@@ -1178,18 +1372,18 @@ eval(shl([V0,V1]), Env, V2, [X0=\=0, Y0=\=0|Cns]) :-
 
 %% shr(x, y): logical shift right of y by x bits
 % JSON arguments are reversed: shr([Y, X]), so V0 = y (value), V1 = x (shift)
-eval(shr([V0,V1]), Env, V2, [X0=0, V2=Y0|Cns]) :-          % shift 0: identity
+eval(_L, shr([V0,V1]), Env, V2, [X0=0, V2=Y0|Cns]) :-          % shift 0: identity
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
-eval(shr([V0,V1]), Env, V2, [X0=\=0, Y0=0, V2=0|Cns]) :-   % value 0: result 0
+eval(_L, shr([V0,V1]), Env, V2, [X0=\=0, Y0=0, V2=0|Cns]) :-   % value 0: result 0
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
 % NOTE: V2 is havocked; the model does not track shr results.
 % Sound bounds: y >> x =< y and, for a literal shift x = num(S),
 % y >> S < 2^(256-S) (e.g. the selector: y >> 224 < 2^32), or 0 if S >= 256.
-eval(shr([V0,V1]), Env, V2, [X0=\=0, Y0=\=0, V2=<Y0|Cns]) :-
+eval(_L, shr([V0,V1]), Env, V2, [X0=\=0, Y0=\=0, V2=<Y0|Cns]) :-
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     word_range(V2, RCns),
@@ -1205,17 +1399,17 @@ shr_bound(Shift, V, Cns) :-
 
 %% sar(x, y): signed arithmetic shift right of y by x bits
 % JSON arguments are reversed: sar([Y, X]), so V0 = y (value), V1 = x (shift)
-eval(sar([V0,V1]), Env, V2, [X0=0, V2=Y0|Cns]) :-          % shift 0: identity
+eval(_L, sar([V0,V1]), Env, V2, [X0=0, V2=Y0|Cns]) :-          % shift 0: identity
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
-eval(sar([V0,V1]), Env, V2, [X0=\=0, Y0=0, V2=0|Cns]) :-   % value 0: result 0
+eval(_L, sar([V0,V1]), Env, V2, [X0=\=0, Y0=0, V2=0|Cns]) :-   % value 0: result 0
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     append(C0, C1, Cns).
 % NOTE: V2 is havocked; the model does not track sar results.
 % Only the word range: a negative value is filled with ones.
-eval(sar([V0,V1]), Env, V2, [X0=\=0, Y0=\=0|Cns]) :-
+eval(_L, sar([V0,V1]), Env, V2, [X0=\=0, Y0=\=0|Cns]) :-
     eval_arg(V0, Env, Y0, C0),
     eval_arg(V1, Env, X0, C1),
     word_range(V2, RCns),
@@ -1224,78 +1418,78 @@ eval(sar([V0,V1]), Env, V2, [X0=\=0, Y0=\=0|Cns]) :-
 % ----------------------------------------------------------------------------
 % Environment reads
 %% gas(): gas still available
-eval(gas,Env, V1,[V1=X0]) :-
-    lookup_evm('gas',Env, X0).
+eval(L, gas,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'gas',Env, X0).
 
 %% address(): address of the current contract
-eval(address, Env, V1,[V1=X0]) :-
-    lookup_evm('address',Env, X0).
+eval(L, address, Env, V1,[V1=X0]) :-
+    lookup_evm(L,'address',Env, X0).
 
 %% balance(a): wei balance at address a
 % a is this contract: the EVM variable balance, as for selfbalance()
-eval(balance([V0]),Env, V1,[A=Self, V1=B|Cns]) :-
+eval(L, balance([V0]),Env, V1,[A=Self, V1=B|Cns]) :-
     eval_arg(V0,Env, A,Cns),
-    lookup_evm('address',Env, Self),
-    lookup_evm('balance',Env, B).
+    lookup_evm(L,'address',Env, Self),
+    lookup_evm(L,'balance',Env, B).
 % a is another account: its balance is not modelled
 % NOTE: V1 is havocked
-eval(balance([V0]),Env, V1,[A=\=Self|Cns]) :-
+eval(L, balance([V0]),Env, V1,[A=\=Self|Cns]) :-
     eval_arg(V0,Env, A,C0),
-    lookup_evm('address',Env, Self),
+    lookup_evm(L,'address',Env, Self),
     word_range(V1, RCns),
     append(C0,RCns,Cns).
 
 %% selfbalance(): wei balance of the current contract
-eval(selfbalance,Env, V1,[V1=X0]) :-
-    lookup_evm('balance',Env, X0).
+eval(L, selfbalance,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'balance',Env, X0).
 
 %% caller(): call sender
-eval(caller,Env, V1,[V1=X0]) :-
-    lookup_evm('msg.sender',Env, X0).
+eval(L, caller,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'msg.sender',Env, X0).
 
 %% callvalue(): wei sent with the current call
-eval(callvalue,Env, V1,[V1=X0]):-
-    lookup_evm('msg.value',Env, X0).
+eval(L, callvalue,Env, V1,[V1=X0]):-
+    lookup_evm(L,'msg.value',Env, X0).
 
 %% chainid(): ID of the executing chain
-eval(chainid,Env, V1,[V1=X0]) :-
-    lookup_evm('chainid',Env, X0).
+eval(L, chainid,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'chainid',Env, X0).
 
 %% basefee(): base fee of the current block
-eval(basefee,Env, V1,[V1=X0]) :-
-    lookup_evm('basefee',Env, X0).
+eval(L, basefee,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'basefee',Env, X0).
 
 %% origin(): transaction sender
-eval(origin,Env, V1,[V1=X0]) :-
-    lookup_evm('tsender',Env, X0).
+eval(L, origin,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'tsender',Env, X0).
 
 %% gasprice(): gas price of the transaction
-eval(gasprice,Env, V1,[V1=X0]) :-
-    lookup_evm('gprice',Env, X0).
+eval(L, gasprice,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'gprice',Env, X0).
 
 %% coinbase(): beneficiary of the current block
-eval(coinbase,Env, V1,[V1=X0]) :-
-    lookup_evm('mbeneficiary',Env, X0).
+eval(L, coinbase,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'mbeneficiary',Env, X0).
 
 %% timestamp(): timestamp of the current block, in seconds
-eval(timestamp,Env, V1,[V1=X0]) :-
-    lookup_evm('timestamp',Env, X0).
+eval(L, timestamp,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'timestamp',Env, X0).
 
 %% number(): number of the current block
-eval(number,Env, V1,[V1=X0]) :-
-    lookup_evm('bnumber',Env, X0).
+eval(L, number,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'bnumber',Env, X0).
 
 %% prevrandao(): randomness provided by the beacon chain
-eval(prevrandao,Env, V1,[V1=X0]) :-
-    lookup_evm('prevrandao',Env, X0).
+eval(L, prevrandao,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'prevrandao',Env, X0).
 
 %% difficulty(): old name of prevrandao (the same EVM instruction)
-eval(difficulty,Env, V1,Cns) :-
-    eval(prevrandao,Env, V1,Cns).
+eval(L, difficulty,Env, V1,Cns) :-
+    eval(L, prevrandao,Env, V1,Cns).
 
 %% gaslimit(): gas limit of the current block
-eval(gaslimit,Env, V1,[V1=X0]) :-
-    lookup_evm('glimit',Env, X0).
+eval(L, gaslimit,Env, V1,[V1=X0]) :-
+    lookup_evm(L,'glimit',Env, X0).
 
 % ----------------------------------------------------------------------------
 % Memory and storage
@@ -1303,25 +1497,31 @@ eval(gaslimit,Env, V1,[V1=X0]) :-
 % this bound
 % TODO: memoryguard does not change the state, so it is treated as a skip
 % for now: the result is always 128.
-eval(memoryguard,_Env, V1,[V1=128]).
+eval(_L, memoryguard,_Env, V1,[V1=128]).
 
 %% mload(p): mem[p..(p+32)), read from the memory M
-eval(mload([mem(Key)]),Env, Value,Cns) :-
-    eval_arg(mem(Key),Env, Value,Cns).
-eval(mload([var(V0)]),Env, V1,Cns) :- % p is a variable: read the cell it points to
+eval(L, mload([mem(Key)]),Env, Value,Cns) :-
+    check_address(L,mem(Key),Env),
+    eval_arg(mem(Key),Env, Value,C1),
+    word_range(Value, RCns),
+    append(C1,RCns, Cns).
+eval(L, mload([var(V0)]),Env, V1,Cns) :- % p is a variable: read the cell it points to
     Env = (_,_,F),
     lookup_list(V0, F, K),
-    eval_arg(mem(K),Env, V1,Cns).
+    eval(L, mload([mem(K)]),Env, V1,Cns).
 
 %% sload(p): storage[p]
-eval(sload([off(Key)]),Env, Value,Cns) :-
-    eval_arg(off(Key),Env, Value,Cns).
-eval(sload([var(V0)]),Env, V1,Cns) :-
+eval(L, sload([off(Key)]),Env, Value,Cns) :-
+    check_address(L,off(Key),Env),
+    eval_arg(off(Key),Env, Value,C1),
+    word_range(Value, RCns),
+    append(C1,RCns, Cns).
+eval(L, sload([var(V0)]),Env, V1,Cns) :-
     Env = (_,_,F),
     lookup_list(V0, F, K),
     ( ( nonvar(K), K = off(_) ) ->
-        eval(sload([K]), Env, V1,Cns)
+        eval(L, sload([K]), Env, V1,Cns)
     ;
-        eval(sload([off(K)]), Env, V1,Cns)
+        eval(L, sload([off(K)]), Env, V1,Cns)
     ).
 
