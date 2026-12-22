@@ -26,11 +26,6 @@ initMEM(Env,C) :-
     memory(F),
     zero_init(F, Env,C).
 
-% freeMEM(-M): every memory location free
-freeMEM(Env) :-
-    memory(F),
-    free_vars(F, Env).
-
 % initEVM(-D, -Cns): every EVM variable set to 0
 initEVM(Env,C) :-
     evm_globals(E),
@@ -41,23 +36,10 @@ freeEVM(Env) :-
     evm_globals(E),
     free_vars(E, Env).
 
-% freeEVM(+EnvI, -EnvO): EnvI with every EVM variable free
-freeEVM(EnvI, EnvO) :-
-    evm_globals(E),
-    free_vars(E,EnvI, EnvO).
-
 % free_vars(+Ids, -Env): environment of free variables
 free_vars([], []).
 free_vars([Id|Ids], [(Id,_)|Gs]):-
     free_vars(Ids, Gs).
-
-% free_vars(+Ids, +EnvI, -EnvO): EnvI with the variables Ids free
-free_vars([],[], []).
-free_vars([I|_Ids],[(J,_)|EnvI], [(I,_)|EnvI]) :-
-    I == J.
-free_vars([I|Ids],[(J,V)|EnvI], [(J,V)|EnvO]) :-
-    I \== J,
-    free_vars(Ids,EnvI, EnvO).
 
 % zero_init(+Ids, -Env, -Cns): environment of variables set to 0
 zero_init([], [],[]).
@@ -144,7 +126,7 @@ r_clause(
 % ============================================================================
 % lookup_evm(+K, +Env, -V): V is the value of the EVM variable K
 lookup_evm(K, (D,_,_), V) :-
-    is_evm(K),
+    check_evm(K),
     lookup_list(K,D, V).
 
 % lookup_list(+I, +L, -V): V is the value of the key I in the list of pairs L
@@ -161,13 +143,16 @@ lookup_list(I,[(J,_)|L], V) :-
 
 % update for storage locations
 update((D,M,S),off(K),NV, (D1,M,S)) :-
+    check_tracked(K,D,storage),
     update_list(D,K,NV, D1).
 % update for memory locations
 update((D,M,S),mem(K),NV, (D,M1,S)) :-
+    check_tracked(K,M,memory),
     update_list(M,K,NV, M1).
 % update for EVM variables
 update((D,M,S),K,NV, (D1,M,S)) :-
-    is_evm(K),
+    atom(K),
+    check_evm(K),
     update_list(D,K,NV, D1).
 % update for local variables
 update((D,M,S),var(K),NV, (D,M,S1)) :-
@@ -196,6 +181,33 @@ update_list_off([(I,V)|E],J,NV, [(I,V)|E1]) :-
     update_list_off(E,J,NV, E1).
 
 % ============================================================================
+% UNTRACKED ADDRESSES AND EVM VARIABLES
+% ============================================================================
+% The tracked addresses are those listed by globals/1 and memory/1, and the
+% tracked EVM variables those listed by evm_globals/1. Using any other one is
+% a mistake in the specification: VeriMAP stops with an error.
+
+% check_tracked(+K, +Cells, +Area): the address K is a key of the list of
+% pairs Cells; otherwise stop with an error. Area is storage or memory.
+check_tracked(K,Cells,_Area) :-
+    member((I,_),Cells), I == K,
+    !.
+check_tracked(K,_Cells,Area) :-
+    untracked_error(K,Area).
+
+% check_evm(+K): K is an EVM variable; otherwise stop with an error
+check_evm(K) :-
+    is_evm(K),
+    !.
+check_evm(K) :-
+    io:map_error(format('untracked EVM variable ~w: add it to evm_globals/1',[K])).
+
+% untracked_error(+K, +Area): print the error and stop
+untracked_error(K,Area) :-
+    ( Area = storage -> List = globals ; List = memory ),
+    io:map_error(format('untracked ~w address 0x~16r: add it to ~w/1',[Area,K,List])).
+
+% ============================================================================
 % HAVOC PREDICATES
 % ============================================================================
 % Replace parts of an environment Env = (D, M, S) with fresh variables:
@@ -221,7 +233,6 @@ havoc_entry((K,_), (K,V), Cns) :-
 % Env is Env0 with the EVM variable K (e.g. gas, balance, returndata)
 % bound to a fresh word; everything else is unchanged.
 havoc_evm(K, Env0, Env, Cns) :-
-    is_evm(K),
     word_range(V, Cns),
     update(Env0, K, V, Env).
 
@@ -253,9 +264,8 @@ havoc_mem((D,M,S), (D,M1,S), Cns) :-
 % havoc_storage(+Env0, -Env, -Cns)
 % Env is Env0 with every storage entry bound to a fresh word.
 % Storage entries are the non-EVM entries of the globals D: the
-% user-defined globals and the off(I) slots (which also hold the
-% balances read by balance(a)). EVM variables, memory and the local
-% environment are unchanged.
+% user-defined globals and the off(I) slots. EVM variables, memory and
+% the local environment are unchanged.
 havoc_storage((D,M,S), (D1,M,S), Cns) :-
     fresh_storage(D, D1, Cns).
 
@@ -297,13 +307,13 @@ tr(cf(cmd(L,goto(L1)), Env), cf(cmd(L1,C), Env), []) :-
 
 % ----------------------------------------------------------------------------
 % Conditional jump
-% cj(v, L1, L2): go to L1 if v = 0 (false), to L2 if v = 1 (true).
+% cj(v, L1, L2): go to L1 if v = 0 (false), to L2 if v =\= 0 (true).
 % The value of v can be read directly from the frame S.
 tr(cf(cmd(L, cj(V0,L1,_L2)), Env), cf(cmd(L1,C), Env), [X0=0|Cns]) :-
     enabled(L),
     eval_arg(V0,Env, X0,Cns), % TODO: v is always local, so a plain lookup would do
     at(L1,C).
-tr(cf(cmd(L, cj(V0,_L1,L2)), Env), cf(cmd(L2,C), Env), [X0=1|Cns]) :-
+tr(cf(cmd(L, cj(V0,_L1,L2)), Env), cf(cmd(L2,C), Env), [X0=\=0|Cns]) :-
     enabled(L),
     eval_arg(V0,Env, X0,Cns),
     at(L2,C).
@@ -336,11 +346,11 @@ tr(cf(cmd(L, sstore([V0, T1])), Env), cf(cmd(L1,C), Env1),Cns) :- % p is a known
     update(Env,off(V1),X0, Env1),
     nextlab(L,L1),
     at(L1,C).
-tr(cf(cmd(L, sstore([V0, T1])), Env), cf(cmd(L1,C), Env1),Cns) :- % p is unbound: any integer slot
+tr(cf(cmd(L, sstore([V0, T1])), Env), cf(cmd(L1,C), Env1),[T1=K|Cns]) :- % p is unbound: any integer slot K
     enabled(L),
     var(T1),
     eval_arg(V0,Env, X0,Cns),
-    update_off(Env,T1,X0, Env1),
+    update_off(Env,K,X0, Env1), % p = K is a constraint: the local p stays unbound
     nextlab(L,L1),
     at(L1,C).
 
@@ -351,10 +361,20 @@ tr(cf(cmd(L, mstore([V0,var(V1)])), (D,M,F)), FinalConfig,Cns) :- % p is a varia
     enabled(L),
     lookup_list(V1,F, K2),
     tr(cf(cmd(L, mstore([V0, mem(K2)])), (D,M,F)), FinalConfig,Cns).
-tr(cf(cmd(L, mstore([V0,mem(V1)])), Env), cf(cmd(L1,C), Env2), Cns) :- % p is a memory key mem(K)
+tr(cf(cmd(L, mstore([V0,mem(V1)])), Env), cf(cmd(L1,C), Env2), Cns) :- % p is a known key mem(K)
     enabled(L),
+    nonvar(V1),
     eval_arg(V0,Env, X0,Cns),
     update(Env, mem(V1), X0, Env2),
+    nextlab(L, L1),
+    at(L1,C).
+tr(cf(cmd(L, mstore([V0,mem(V1)])), Env), cf(cmd(L1,C), Env2), [V1=K|Cns]) :- % p is unbound: any key K
+    enabled(L),
+    var(V1),
+    eval_arg(V0,Env, X0,Cns),
+    Env = (_,M,_),
+    member((K,_),M),
+    update(Env, mem(K), X0, Env2), % p = K is a constraint, as for sstore
     nextlab(L, L1),
     at(L1,C).
 
@@ -386,6 +406,12 @@ mem_op(datacopy).         % datacopy(t, f, s):        like codecopy
 mem_op(setimmutable).     % setimmutable(off, "name", v): writes into memory
 
 % ----------------------------------------------------------------------------
+% End of the transaction: return, stop, selfdestruct, revert, invalid
+% These statements have no tr/3 rule, on purpose: the analysis is about a
+% single transaction and the reachability of panic_error_0x01, and nothing
+% is executed after them, so the path stops there.
+
+% ----------------------------------------------------------------------------
 % Function call
 r_clause(
     tr(cf(cmd(L, fun_call(F, InputList, OutputList)), Env), Cf3,Cs2), [
@@ -401,6 +427,7 @@ r_clause(
 
 % Function call prologue
 fun_call_prologue(F,InputList,Env, cf(cmd(FL,C),Env1),Cf2,Cns) :-
+    check_supported(F),
     % evaluate the function inputs
     eval_list(InputList,Env,[], Vs,Cs1),
     % build the frame for parameters and local variables
@@ -432,26 +459,6 @@ fun_call_epilogue(F,L,OutputList,Cf1,Env2, Cf2, Cs) :-
     Env3 = (_,_,Loc),
     Env4 = (D,M,Loc),
     Cf2 = cf(cmd(L2,C2), Env4).
-% the callee reverts
-fun_call_epilogue(F,L,_OutputList,Cf1,_Env0, Cf2,Cns) :-
-    % retrieve any revert of F
-    at(L1, revert(R)), atom_concat(F,_,L1),
-    Cf1 = cf(cmd(L1, revert(R)), _Env),
-    initGLB(D0,Cns), % User-def set to 0; EVM var: free
-    freeMEM(M0), % MEM var: free
-    initLOC(S0),
-    nextlab(L, L2), % NOTE: reusing the label of the command at L2
-    Cf2 = cf(cmd(L2, revert(R)), (D0,M0,S0)).
-% the callee executes return
-fun_call_epilogue(F,L,_OutputList,Cf1,_Env0, Cf2,[]) :-
-    % retrieve any return of F
-    at(L1,return(R)), atom_concat(F,_,L1),
-    Cf1 = cf(cmd(L1, return(R)), Env),
-    freeEVM(Env,(D0,_,_)), % User-def: unaltered; EVM var: free
-    freeMEM(M0), % MEM var: free
-    initLOC(S0),
-    nextlab(L, L2), % NOTE: reusing the label of the command at L2
-    Cf2 = cf(cmd(L2, return(R)), (D0,M0,S0)).
 % the callee reaches panic_error_0x01
 fun_call_epilogue(_F,_L,_OutputList,Cf1,Env0, Cf2, []) :-
     Cf1 = cf(cmd(panic_error_0x01, abort), Env1),
@@ -461,6 +468,29 @@ fun_call_epilogue(_F,_L,_OutputList,Cf1,Env0, Cf2, []) :-
 
 % ----------------------------------------------------------------------------
 % Function call prologue: auxiliary predicates
+
+% check_supported(+F): stop with an error if F is a helper that computes the
+% storage address of a mapping entry, or of the data of a dynamic array, with
+% keccak256: mappings and dynamic arrays are not supported yet.
+check_supported(F) :-
+    hashed_address(F),
+    !,
+    io:map_error(format('unsupported: mapping or dynamic array (~w)',[F])).
+check_supported(_F).
+
+% hashed_address(+F): F is a storage address helper generated by solc that
+% uses keccak256 (the helper of a fixed-size array does not use it)
+hashed_address(F) :-
+    ( sub_atom(F,_,_,_,mapping_index_access_)
+    ; sub_atom(F,_,_,_,array_dataslot_)
+    ),
+    atom_concat(F,'_Block',Prefix),
+    ( at(L,asgn(_,expr(keccak256(_))))
+    ; at(L,keccak256(_)) % written without its output by the translator
+    ),
+    atom_concat(Prefix,_,L),
+    !.
+
 eval_list([],_Env,Cs, [],Cs).
 eval_list([off(K)|Es],Env,CsI, [off(K)|Vs],CsO):-
     eval_list(Es,Env,CsI, Vs,CsO).
@@ -718,12 +748,16 @@ eval_arg(X,_Env, X,[]) :-
 eval_arg(A,_Env, V,[V=X]) :-
     nonvar(A),
     A = num(X).
+% plain number: a local that holds a constant computed by not(num(C))
+eval_arg(A,_Env, V,[V=A]) :-
+    number(A).
 % offset
 eval_arg(A,(D,_,_), V,[V=X]) :-
     nonvar(A),
     A = off(K),
     nonvar(K),
     !,
+    check_tracked(K,D,storage),
     lookup_list(K,D,X).
 eval_arg(A,(D,_,_), V,[K=I,V=X]) :-
     nonvar(A),
@@ -740,7 +774,14 @@ eval_arg(A,(D,M,F), V,C) :-
 eval_arg(A,(_,M,_), V,[V=X]) :-
     nonvar(A),
     A = mem(K),
+    nonvar(K),
+    check_tracked(K,M,memory),
     lookup_list(K,M,X).
+eval_arg(A,(_,M,_), V,[K=I,V=X]) :-
+    nonvar(A),
+    A = mem(K),
+    var(K),
+    member((I,X),M).
 
 % ============================================================================
 % EXPRESSION EVALUATION: eval/4
@@ -957,7 +998,6 @@ havoc_op(tload).           % tload(p):         transient storage at p
 havoc_op(pc).              % pc():             current program counter
 havoc_op(blobhash).        % blobhash(i):      versioned hash of blob i
 havoc_op(blobbasefee).     % blobbasefee():    blob base fee of the block
-havoc_op(difficulty).      % difficulty():     old name of prevrandao
 havoc_op(loadimmutable).   % loadimmutable(n): value of immutable n
 havoc_op(linkersymbol).    % linkersymbol(l):  address of library l, bounded
 
@@ -1009,17 +1049,21 @@ eval(phiFunction([V0]),Env, V2,[V1=V2|Cns]) :-
 %% and(x, y): bitwise and of x and y (bit i of the result is 1 iff bit i of
 % both operands is 1)
 % JSON arguments are reversed: and([Y, X]), so V0 = y, V1 = x
-% NOTE: a literal mask is recognised only as the FIRST argument of the
-%   Prolog encoding, i.e. and([num(Mask), Value]). This is the form produced
-%   by Solidity's cleanup helpers (Yul: and(value, mask)). A mask in the
-%   second position, e.g. from hand-written inline assembly and(mask, x),
-%   is not recognised: the generic rules below still apply (sound), but the
-%   result is havocked and precision is lost.
-eval(and([V0, V1]), Env, V2, Cns) :-            % literal low-ones mask 2^k-1
-    low_ones_mask(V0, M),
+% A constant mask is recognised in either position, as a literal num(C) or
+% as a local variable that holds a constant.
+eval(and([V0, V1]), Env, V2, Cns) :-            % low mask 2^k-1
+    const_operand(V0, V1, Env, M, T),
+    low_mask(M),
     !,
-    eval_arg(V1, Env, X0, C1),
+    eval_arg(T, Env, X0, C1),
     truncate_mask(X0, M, V2, C2),
+    append(C1, C2, Cns).
+eval(and([V0, V1]), Env, V2, Cns) :-            % high mask 2^256-2^k
+    const_operand(V0, V1, Env, M, T),
+    high_mask(M, P),
+    !,
+    eval_arg(T, Env, X0, C1),
+    clear_low_bits(X0, P, V2, C2),
     append(C1, C2, Cns).
 eval(and([V0, V1]), Env, V2, [Y0=0, V2=0|Cns]) :-                 % y = 0
     eval_arg(V0, Env, Y0, C0),
@@ -1044,11 +1088,40 @@ truncate_mask(X, M, T, [X=<M, T=X]).
 % NOTE: T is havocked
 truncate_mask(X, M, T, [X>M, T>=0, T=<M]).
 
-% low_ones_mask(+Arg, -M): Arg is num(M) with M = 2^k - 1, 1 =< k =< 256,
-% i.e. the k lowest bits are all 1 and the others are 0
+% clear_low_bits(+X, +P, -T, -Cns): T = X with its k lowest bits set to 0,
+% where P = 2^k: T is the largest multiple of P not greater than X
+clear_low_bits(X, P, T, [X<P, T=0]).
+% NOTE: T is havocked
+clear_low_bits(X, P, T, [X>=P, T>X-P, T=<X]).
+
+% const_operand(+Arg0, +Arg1, +Env, -C, -Other): one of the two arguments is
+% the constant C, Other is the other one
+const_operand(V0, V1, Env, C, V1) :-
+    const_arg(V0, Env, C).
+const_operand(V0, V1, Env, C, V0) :-
+    const_arg(V1, Env, C).
+
+% const_arg(+Arg, +Env, -C): Arg is the integer literal C, or a local
+% variable that holds the integer C
+const_arg(num(C), _Env, C) :-
+    integer(C).
+const_arg(var(K), (_,_,S), C) :-
+    lookup_list(K, S, C),
+    integer(C).
+
+% high_mask(+M, -P): M = 2^256 - P with P = 2^k, 1 =< k =< 255, i.e. the k
+% lowest bits are all 0 and the others are 1 (e.g. k = 160: the complement
+% of the address mask)
+high_mask(M, P) :-
+    M > 0,
+    P is 2^256 - M,
+    P > 1, P /\ (P - 1) =:= 0.
+
+% low_mask(+M): M = 2^k - 1, 1 =< k =< 256, i.e. the k lowest bits are all 1
+% and the others are 0
 % (address mask k = 160, uint8 k = 8, ..., all-ones word k = 256)
-low_ones_mask(num(M), M) :-
-    integer(M), M > 0,
+low_mask(M) :-
+    M > 0,
     M1 is M + 1, M1 /\ M =:= 0,
     M =< 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.
 
@@ -1076,7 +1149,12 @@ eval(or([V0,V1]),Env, V2,[Y0=\=0, X0=\=0, V2>=X0, V2>=Y0, V2=<X0+Y0|Cns]) :-
     append([C0,C1,RCns],Cns).
 
 %% not(x): bitwise negation of x (its 256-bit complement)
-% eval(not([V0]), Env, V2) :- Mask is (2^256 - 1), eval_arg(V0, Env, X), V2 is Mask - X.
+% The complement of a literal is computed here: V2 is a number, so that and/2
+% can recognise it as a mask.
+eval(not([num(C)]),_Env, V2,[]) :-
+    integer(C),
+    !,
+    V2 is 2^256 - 1 - C.
 eval(not([V0]),Env, V2,[V2 = 115792089237316195423570985008687907853269984665640564039457584007913129639935 - X|Cns]) :-
     eval_arg(V0,Env, X,Cns).
 
@@ -1154,10 +1232,18 @@ eval(address, Env, V1,[V1=X0]) :-
     lookup_evm('address',Env, X0).
 
 %% balance(a): wei balance at address a
-eval(balance([V0]),Env, V1,[V1=X0|Cns]) :-
-    eval_arg(V0,Env, V2,Cns1),
-    eval_arg(off(V2),Env, X0,Cns2),
-    append(Cns1,Cns2,Cns).
+% a is this contract: the EVM variable balance, as for selfbalance()
+eval(balance([V0]),Env, V1,[A=Self, V1=B|Cns]) :-
+    eval_arg(V0,Env, A,Cns),
+    lookup_evm('address',Env, Self),
+    lookup_evm('balance',Env, B).
+% a is another account: its balance is not modelled
+% NOTE: V1 is havocked
+eval(balance([V0]),Env, V1,[A=\=Self|Cns]) :-
+    eval_arg(V0,Env, A,C0),
+    lookup_evm('address',Env, Self),
+    word_range(V1, RCns),
+    append(C0,RCns,Cns).
 
 %% selfbalance(): wei balance of the current contract
 eval(selfbalance,Env, V1,[V1=X0]) :-
@@ -1203,6 +1289,10 @@ eval(number,Env, V1,[V1=X0]) :-
 eval(prevrandao,Env, V1,[V1=X0]) :-
     lookup_evm('prevrandao',Env, X0).
 
+%% difficulty(): old name of prevrandao (the same EVM instruction)
+eval(difficulty,Env, V1,Cns) :-
+    eval(prevrandao,Env, V1,Cns).
+
 %% gaslimit(): gas limit of the current block
 eval(gaslimit,Env, V1,[V1=X0]) :-
     lookup_evm('glimit',Env, X0).
@@ -1216,8 +1306,12 @@ eval(gaslimit,Env, V1,[V1=X0]) :-
 eval(memoryguard,_Env, V1,[V1=128]).
 
 %% mload(p): mem[p..(p+32)), read from the memory M
-eval(mload([V0]),Env, V1,[V1=X0|Cns]):-
-    eval_arg(V0,Env, X0,Cns).
+eval(mload([mem(Key)]),Env, Value,Cns) :-
+    eval_arg(mem(Key),Env, Value,Cns).
+eval(mload([var(V0)]),Env, V1,Cns) :- % p is a variable: read the cell it points to
+    Env = (_,_,F),
+    lookup_list(V0, F, K),
+    eval_arg(mem(K),Env, V1,Cns).
 
 %% sload(p): storage[p]
 eval(sload([off(Key)]),Env, Value,Cns) :-

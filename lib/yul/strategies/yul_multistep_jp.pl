@@ -86,7 +86,11 @@ is_unfoldable(_Ctx,tr(_Cf1,_Cf2,_)).
 % -- tr -------------------------------------------------------------------------
 is_callable(_Ctx,tr(Cf1,_Cf2, _)) :-
     getCmdType(Cf1,Cmd),
-    member(Cmd,[asgn,mstore,sstore,cj,call,revert,goto,log3]).
+    member(Cmd,[asgn,mstore,sstore,cj,goto,
+        call,callcode,delegatecall,staticcall,create,create2,
+        log0,log1,log2,log3,log4,
+        mstore8,mcopy,calldatacopy,codecopy,extcodecopy,returndatacopy,
+        datacopy,setimmutable]).
 
 is_callable(_Ctx,P) :-
     functor(P,F,_),

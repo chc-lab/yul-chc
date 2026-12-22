@@ -5,7 +5,8 @@ evm_globals([
     'calldata', 
     'gas',
     'msg.sender',
-    'msg.value'
+    'msg.value',
+    'returndata'
 ]).
 % property
 prop(Env1, Cf0, [
