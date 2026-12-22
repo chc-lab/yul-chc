@@ -8,7 +8,7 @@
 % INITIAL ENVIRONMENT
 % ============================================================================
 % Environments Env = (D, M, S): globals D (EVM variables and user-defined
-% globals), memory M, and the frame S of the current function.
+% globals), memory M, and the local environment S of the current function.
 
 % initGLB(-D, -Cns): EVM variables free, user-defined globals set to 0
 initGLB(Env,C) :-
@@ -347,7 +347,7 @@ tr(cf(cmd(L,goto(L1)), Env), cf(cmd(L1,C), Env), []) :-
 % ----------------------------------------------------------------------------
 % Conditional jump
 % cj(v, L1, L2): go to L1 if v = 0 (false), to L2 if v =\= 0 (true).
-% The value of v can be read directly from the frame S.
+% The value of v can be read directly from the local environment S.
 tr(cf(cmd(L, cj(V0,L1,_L2)), Env), cf(cmd(L1,C), Env), [X0=0|Cns]) :-
     enabled(L),
     eval_arg(V0,Env, X0,Cns), % TODO: v is always local, so a plain lookup would do
@@ -362,7 +362,7 @@ tr(cf(cmd(L, cj(V0,_L1,L2)), Env), cf(cmd(L2,C), Env), [X0=\=0|Cns]) :-
 % asgn(x, expr(e)): x := e. The value of e is computed by eval/5, which has
 % as many clauses as each operation needs (lt, gt, ...), also for operations
 % that read the environment (address, gas, balance):
-%   eval(L, Op([Args]), (Globals, Memory, Frame), Value, Cns)
+%   eval(L, Op([Args]), (Globals, Memory, Locals), Value, Cns)
 % L is the label of the assignment, used by or and by the error messages
 tr(cf(cmd(L, asgn(X,expr(E))), Env), cf(cmd(L1,C), Env1), Cns) :-
     enabled(L),
@@ -425,7 +425,7 @@ tr(cf(cmd(L, mstore([V0,mem(V1)])), Env), cf(cmd(L1,C), Env2), [V1=K|Cns]) :- % 
 % Group 3: statements that write memory, Op(Args) with Op one of the
 % operations listed by mem_op/1.
 % The step havocs all of memory (a fresh word for every cell) and moves
-% to the next label; storage, the EVM variables and the frame are
+% to the next label; storage, the EVM variables and the local environment are
 % unchanged. The only constraints are the ranges of the fresh words.
 % The arguments are not evaluated.
 % Havocking all of memory is sound but coarse: a later refinement may
@@ -506,7 +506,7 @@ fun_call_prologue(F,InputList,Env, cf(cmd(FL,C),Env1),Cf2,Cns) :-
     check_supported(F),
     % evaluate the function inputs
     eval_list(InputList,Env,[], Vs,Cs1),
-    % build the frame for parameters and local variables
+    % build the local environment: parameters and local variables
     build_funenv_invert(F,Vs, Frame,Cs2), append(Cs1,Cs2,Cns),
     Env = (D,M,_S), Env1 = (D,M,Frame),
     % function entry point
@@ -525,7 +525,6 @@ fun_call_epilogue(F,L,OutputList,Cf1,Env2, Cf2, Cs) :-
     % evaluate the returned values
     eval_outputs(ReturnVars,Env1,[], EvaluatedOutputs,Cs1),
     % update the callee environment
-    %assign_outputs(OutputList, EvaluatedOutputs, Env2, Env3),  Cs2=[],
     assign_outputs(OutputList, EvaluatedOutputs, Env2, Env3,Cs2),
     append(Cs1,Cs2,Cs),
     % command to execute after the function returns
@@ -581,7 +580,7 @@ pair_params_values([var(K)|Ps], [V|Vs], [(K, V)|Rest]) :-
     pair_params_values(Ps, Vs, Rest).
 
 build_params_frame_invert(Params, Vs, Frame) :-
-    reverse_list(Params, ParamsInv),
+    reverse(Params, ParamsInv),
     pair_params_values(ParamsInv, Vs, Frame).
 
 build_funenv_invert(F,Vs, Frame,Cns) :-
@@ -606,28 +605,12 @@ eval_outputs([V|Vs],Env,CsI, [Val|Vals],CsO) :-
     append(CsI,C,CsI1),
     eval_outputs(Vs,Env,CsI1, Vals,CsO).
 
-% assign_outputs(+Vars, +Vals, +Env0, -Env)
-% NOTE: unused (referenced only in a commented-out line of fun_call_epilogue/7)
-assign_outputs([], [], Env, Env).
-assign_outputs([var(Key)|RestVars],[Val|RestVals],Env, Env2) :-
-    update(Env,var(Key),Val,Env1),
-    assign_outputs(RestVars,RestVals,Env1, Env2).
-
 % assign_outputs(+Vars, +Vals, +Env0, -Env, -Cns): each output variable of
 % Vars gets a fresh value, equal to its result in Vals
 assign_outputs([], [], Env, Env,[]).
 assign_outputs([var(Key)|RestVars],[Val|RestVals],Env, Env2,[Var=Val|Cs]) :-
     update(Env,var(Key),Var,Env1),
     assign_outputs(RestVars,RestVals,Env1, Env2,Cs).
-
-% reverse_list(+L, -R): R is the list L reversed
-reverse_list(List, Reversed) :-
-    reverse_list_acc(List, [], Reversed).
-
-% reverse_list_acc(+L, +Acc, -R): auxiliary predicate of reverse_list/2
-reverse_list_acc([], Acc, Acc).
-reverse_list_acc([Head|Tail], Acc, Reversed) :-
-    reverse_list_acc(Tail, [Head|Acc], Reversed).
 
 % ----------------------------------------------------------------------------
 % Group 1: statements treated as a skip, Op(Args) with Op one of
@@ -1176,6 +1159,10 @@ havoc_bound(addmod, addmod([M|_]), Env, V, Cns) :-
     mod_bound(M, Env, V, Cns).
 havoc_bound(mulmod, mulmod([M|_]), Env, V, Cns) :-
     mod_bound(M, Env, V, Cns).
+havoc_bound(byte, byte([_X, N]), Env, V, Cns) :-  % n is a constant: one case
+    const_arg(N, Env, C),
+    !,
+    ( C > 31 -> Cns = [V = 0] ; Cns = [V =< 255] ).
 havoc_bound(byte, byte([_X, N]), Env, V, Cns) :-
     eval_arg(N, Env, N0, NCns),
     (   BCns = [N0 > 31, V = 0]
@@ -1195,6 +1182,10 @@ bounded_op(clz).
 bounded_op(linkersymbol).
 
 % mod_bound(+M, +Env, ?V, -Cns): V is a result modulo M
+mod_bound(M, Env, V, Cns) :-                      % M is a constant: one case
+    const_arg(M, Env, C),
+    !,
+    ( C =:= 0 -> Cns = [V = 0] ; Cns = [V < C] ).
 mod_bound(M, Env, V, Cns) :-
     eval_arg(M, Env, M0, MCns),
     (   BCns = [M0 = 0, V = 0]
