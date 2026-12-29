@@ -380,6 +380,10 @@ tr(cf(cmd(L, sstore([V0, T1])), (D,M,F)), FinalConfig,Cns) :- % p is a variable:
     nonvar(T1), T1=var(V1),
     lookup_list(V1,F, K2),
     tr(cf(cmd(L, sstore([V0, K2])), (D,M,F)), FinalConfig,Cns).
+tr(cf(cmd(L, sstore([V0, T1])), Env), FinalConfig,Cns) :- % p is a number K, computed by not(num(C)): slot off(K)
+    enabled(L),
+    number(T1),
+    tr(cf(cmd(L, sstore([V0, off(T1)])), Env), FinalConfig,Cns).
 tr(cf(cmd(L, sstore([V0, T1])), Env), cf(cmd(L1,C), Env1),Cns) :- % p is a known slot off(K)
     enabled(L),
     nonvar(T1), T1=off(V1),
