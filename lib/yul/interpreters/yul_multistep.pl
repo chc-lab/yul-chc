@@ -946,8 +946,7 @@ word_size(1157920892373161954235709850086879078532699846656405640394575840079131
 %% mul(x, y): (x * y) mod 2^256
 % JSON arguments are reversed: mul([Y, X]), so V0 = y, V1 = x
 % The constraints stay linear (LIA): X0*Y0 is never emitted.
-% Literal operand num(C): C is known in Prolog, so C*X is linear. The result
-% is exact if there is no overflow (also when X = 0 or C = 0).
+% One operand is a literal num(C), so C*X is linear.
 eval(_L, mul([num(C),V1]), Env, V2,Cns) :-
     integer(C),
     eval_arg(V1,Env, X0,C1),
@@ -980,10 +979,8 @@ eval(_L, mul([V0,V1]), Env, V2,[Y0=\=0, X0=\=0|Cns]) :-
 % mul_literal(+C, ?X, ?V, -Cns): V = (C * X) mod 2^256, C an integer
 mul_literal(C,X, V,[C*X<W, V=C*X]) :-      % no overflow
     word_size(W).
-mul_literal(C,X, V,[C*X>=W|RCns]) :-       % overflow
-    % NOTE: V is havocked
-    word_size(W),
-    word_range(V, RCns).
+mul_literal(C,X, V,[C*X>=W, C*X=W*Q+V, Q>=1, Q<C, V>=0, V<W]) :- % overflow
+    word_size(W).                          % Q: how many times C*X wraps around
 
 % literal(+Arg): Arg is an integer literal num(C)
 literal(num(C)) :- integer(C).
